@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Upstream Watch
+
+on:
+  schedule:
+    - cron: "17 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-opencut:
+    name: Check OpenCut upstream release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Open issue when upstream has a newer release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_REPO: OpenCut-app/OpenCut
+          CHANGELOG_URL: https://opencut.app/changelog
+        run: |
+          set -euo pipefail
+
+          CURRENT_VERSION="$(sed -n 's/^ARG OPENCUT_VERSION=//p' Dockerfile | head -1)"
+          if [[ -z "$CURRENT_VERSION" ]]; then
+            echo "Could not find ARG OPENCUT_VERSION in Dockerfile" >&2
+            exit 1
+          fi
+
+          release_json="$(gh api "repos/${UPSTREAM_REPO}/releases/latest")"
+          LATEST_VERSION="$(jq -r '.tag_name' <<< "$release_json")"
+          RELEASE_URL="$(jq -r '.html_url' <<< "$release_json")"
+          PUBLISHED_AT="$(jq -r '.published_at' <<< "$release_json")"
+          RELEASE_NAME="$(jq -r '.name // .tag_name' <<< "$release_json")"
+          RELEASE_NOTES="$(jq -r '.body // "No release notes provided."' <<< "$release_json" | head -c 12000)"
+
+          echo "Current OpenCut version: ${CURRENT_VERSION}"
+          echo "Latest OpenCut version: ${LATEST_VERSION}"
+
+          if [[ "$CURRENT_VERSION" == "$LATEST_VERSION" ]]; then
+            echo "OpenCut is already up to date."
+            exit 0
+          fi
+
+          gh label create upstream-update --color 0E8A16 --description "Official upstream update available" || true
+          gh label create opencut --color 5319E7 --description "OpenCut image maintenance" || true
+
+          title="Update OpenCut from ${CURRENT_VERSION} to ${LATEST_VERSION}"
+          existing_issue="$(gh issue list \
+            --state open \
+            --search "repo:${GH_REPO} is:issue is:open in:title \"${title}\"" \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          if [[ -n "$existing_issue" ]]; then
+            echo "Issue #${existing_issue} already tracks ${LATEST_VERSION}."
+            exit 0
+          fi
+
+          body_file="$(mktemp)"
+          cat > "$body_file" <<EOF
+          An official OpenCut release newer than the packaged HelmForge image was found.
+
+          ## Version
+
+          - Current packaged version: \`${CURRENT_VERSION}\`
+          - Latest upstream version: \`${LATEST_VERSION}\`
+          - Release name: ${RELEASE_NAME}
+          - Published at: ${PUBLISHED_AT}
+
+          ## Official Sources
+
+          - Upstream repository: https://github.com/${UPSTREAM_REPO}
+          - Release notes: ${RELEASE_URL}
+          - Changelog: ${CHANGELOG_URL}
+
+          ## Update Instructions
+
+          1. Update \`ARG OPENCUT_VERSION\` in \`Dockerfile\`.
+          2. Update \`DEFAULT_OPENCUT_VERSION\` and the \`workflow_dispatch\` default in \`.github/workflows/build.yaml\`.
+          3. Update README examples and image tags.
+          4. Build locally with:
+
+             \`\`\`bash
+             docker build --build-arg OPENCUT_VERSION=${LATEST_VERSION} -t helmforge/opencut:${LATEST_VERSION} .
+             docker run --rm -p 3000:3000 helmforge/opencut:${LATEST_VERSION}
+             \`\`\`
+
+          5. Validate the health endpoint and browser smoke test.
+          6. Open a PR with the version bump, validation evidence, and any chart/site follow-up required by HelmForge.
+
+          ## Release Notes
+
+          ${RELEASE_NOTES}
+
+          EOF
+
+          gh issue create \
+            --title "$title" \
+            --label upstream-update \
+            --label opencut \
+            --body-file "$body_file"
